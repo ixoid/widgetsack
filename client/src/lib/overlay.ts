@@ -39,8 +39,10 @@ import { singleFlight } from './core/singleFlight';
 import { asyncCache } from './core/asyncCache';
 import {
 	driftTrigger,
+	dpiMismatch,
 	fitWindowVerified,
 	overlayDriftMismatch,
+	recoverDpiVerified,
 	type PhysicalBox
 } from './core/windowFit';
 
@@ -356,7 +358,12 @@ export async function monitorWorkArea(): Promise<Rect | null> {
  * On Windows a fit is not the last word — a DPI hop between monitors (WM_DPICHANGED inside our own
  * SetWindowPos, answered by tao with the OS-suggested rect) or a display-topology change can leave
  * the window a few px off, which shows up as widgets clipped at a monitor edge. Any retry or final
- * mismatch is logged with the observed rect so a stubborn case is diagnosable from the log file. */
+ * mismatch is logged with the observed rect so a stubborn case is diagnosable from the log file.
+ * After the geometry converges, the CONTENT scale is verified too (recoverDpiVerified): a window can
+ * sit at a perfect rect while its webview renders at another monitor's DPI (seen after Windows flaps
+ * a monitor off the topology) — widgets then render oversized and overflow. `respawn` hands a stuck
+ * window to the backend for a fresh-webview rebuild; null = no respawn for this window (main logs
+ * and waits for the next topology tick instead). */
 async function fitWindowToMonitor(
 	win: {
 		setPosition: (p: PhysicalPosition) => Promise<void>;
@@ -365,7 +372,8 @@ async function fitWindowToMonitor(
 		outerSize: () => Promise<{ width: number; height: number }>;
 	},
 	m: Monitor,
-	what: string
+	what: string,
+	respawn: (() => Promise<void>) | null
 ): Promise<void> {
 	const target: PhysicalBox = {
 		x: m.position.x,
@@ -408,6 +416,35 @@ async function fitWindowToMonitor(
 					: `still off after ${result.attempts} passes (${result.mismatch})`)
 		);
 	}
+	// Geometry converged — now the content scale. debugWindowed is a user-driven diagnostic window
+	// (the drift probe skips it too), and every step here is logged so a stuck DPI is diagnosable.
+	if (readOverlayPrefs().debugWindowed) return;
+	const dpi = await recoverDpiVerified(
+		{
+			readContentScale: () => Promise.resolve(window.devicePixelRatio),
+			nudgeSize: async () => {
+				// ±1 px height and back: a geometry change forces WebView2 to re-query the DPI, and the
+				// final set leaves the exact monitor rect as the last word.
+				await win.setSize(new PhysicalSize(target.w, target.h + 1));
+				await win.setSize(new PhysicalSize(target.w, target.h));
+			},
+			respawn:
+				respawn ??
+				(async () => {
+					throw new Error('no respawn path for this window');
+				})
+		},
+		m.scaleFactor,
+		{ sleep: (ms) => new Promise((r) => setTimeout(r, ms)) }
+	);
+	if (dpi.action !== 'none') {
+		logClient(
+			dpi.ok ? 'info' : 'warn',
+			'overlay',
+			`${what}: content DPI ${dpi.ok ? 'recovered via' : 'STUCK after'} ${dpi.action}` +
+				` (target ${m.scaleFactor}) — ${dpi.mismatch ?? 'clean'}`
+		);
+	}
 }
 
 /** Size and position the main window to exactly cover the PRIMARY monitor. The main window
@@ -426,7 +463,9 @@ export async function fillPrimaryMonitor(): Promise<void> {
 	const monitor = (await primaryMonitor()) ?? (await currentMonitor());
 	if (!monitor) return;
 	const win = getCurrentWindow();
-	await fitWindowToMonitor(win, monitor, 'fillPrimaryMonitor');
+	// No respawn: `main` can't hand itself to the backend without tearing down its own JS context;
+	// a stuck primary logs and retriesthe ladder on the next refit (topology tick / tray re-fit).
+	await fitWindowToMonitor(win, monitor, 'fillPrimaryMonitor', null);
 	if (!readOverlayPrefs().debugWindowed) {
 		try {
 			await win.setDecorations(false);
@@ -463,7 +502,11 @@ export async function fillOwnMonitor(key: string): Promise<void> {
 			return;
 		}
 		if (await win.isMinimized()) await win.unminimize();
-		await fitWindowToMonitor(win, m, `fillOwnMonitor(${key})`);
+		// A stuck webview DPI (seen after Windows flaps a monitor off the topology) survives nudges
+		// only rarely; the backend rebuild is the guaranteed fix, rate-limited on its side.
+		await fitWindowToMonitor(win, m, `fillOwnMonitor(${key})`, () =>
+			invoke(COMMANDS.respawnOverlay, { key }).then(() => undefined)
+		);
 		const prefs = readOverlayPrefs();
 		if (!prefs.debugWindowed) {
 			// No border/title bar (the window-state plugin can restore a stale decorations:true).
@@ -523,12 +566,17 @@ export async function overlayDrift(key: string | null): Promise<string | null> {
 			win.isVisible(),
 			win.isMinimized()
 		]);
-		return overlayDriftMismatch(
+		const geom = overlayDriftMismatch(
 			{ x: m.position.x, y: m.position.y, w: m.size.width, h: m.size.height },
 			{ x: pos.x, y: pos.y, w: size.width, h: size.height },
 			visible,
 			minimized
 		);
+		if (geom !== null) return geom;
+		// Geometry is clean, but the CONTENT may render at another monitor's DPI (seen after Windows
+		// flaps a monitor off the topology): report it as drift so a refit — whose fit path carries
+		// the recovery ladder — gets triggered for what geometry checks alone can never see.
+		return dpiMismatch(m.scaleFactor, window.devicePixelRatio);
 	} catch {
 		return null;
 	}

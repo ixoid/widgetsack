@@ -390,6 +390,7 @@ async fn main() -> Result<(), ()> {
             command::windows::get_overlay_edit,
             command::windows::quit_flushed,
             command::windows::reload_window,
+            command::windows::respawn_overlay,
             command::logging::log_diag,
             command::logging::log_client,
             command::application::check_app_update,

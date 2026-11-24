@@ -124,6 +124,9 @@ fn log_snapshot_windows(app: &tauri::AppHandle, reason: &'static str) {
             .field("y", box_px.y)
             .field("width", box_px.w)
             .field("height", box_px.h)
+            // Geometry alone hid the monitor-flap DPI churn: a snapshot where every rect looks
+            // right can still follow a scale change (the stuck-content-DPI diagnosis of 2026-11-24).
+            .field("scale_factor", monitor.scale_factor())
             .emit();
     }
     for (label, window) in windows {

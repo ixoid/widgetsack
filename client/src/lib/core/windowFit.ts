@@ -89,3 +89,78 @@ export function driftTrigger(
 ): { fire: boolean; next: string | null } {
 	return { fire: current !== null && current !== last, next: current };
 }
+
+/** Describe a CONTENT-DPI drift: the scale the webview actually renders at (`contentScale`, i.e.
+ * `window.devicePixelRatio`) vs the scale of the monitor the window fits (`targetScale`). A window
+ * can sit at a pixel-perfect rect while its content renders at ANOTHER monitor's scale — Windows
+ * flaps a monitor off the topology for a few seconds and WebView2 re-renders with the stale DPI
+ * (widgets 25% bigger and clipped at the screen edge). Geometry checks can never see this: only the
+ * content scale vs the monitor scale can. Null when they agree (epsilon absorbs rounding jitter). */
+export function dpiMismatch(targetScale: number, contentScale: number): string | null {
+	const eps = 0.02;
+	if (Math.abs(contentScale - targetScale) <= eps) return null;
+	const fmt = (n: number): string => String(Math.round(n * 100) / 100);
+	return `dpi ${fmt(contentScale)}≠${fmt(targetScale)}`;
+}
+
+/** The window operations a DPI recovery needs. `readContentScale` is the webview's live render scale
+ * (injected so this policy is testable without a DOM); `nudgeSize` briefly resizes the window — a
+ * geometry change is the cheapest kick that makes WebView2 re-query the DPI; `respawn` hands the
+ * window to the backend for a destroy + fresh-webview rebuild, the only fix for an HWND whose DPI
+ * is stuck (the backend rate-limits it, so a pathological environment can't loop). */
+export type DpiRecoveryOps = {
+	readContentScale: () => Promise<number>;
+	nudgeSize: () => Promise<void>;
+	respawn: () => Promise<void>;
+};
+
+export type DpiRecoveryResult = {
+	/** True when the content renders at the target scale (or the window is beyond our reach). */
+	ok: boolean;
+	/** What was done: nothing / the size nudge fixed it / handed to the backend respawn. */
+	action: 'none' | 'nudge' | 'respawn';
+	/** The DPI mismatch that started the recovery (null when there was none). */
+	mismatch: string | null;
+};
+
+/** Post-fit content-DPI recovery ladder: read the webview's render scale against `targetScale`;
+ * on a mismatch nudge the window size (forcing WebView2 to re-query the DPI), settle, and re-check;
+ * still stuck — respawn the window through the backend (terminal: the fresh webview re-runs its own
+ * fit + this ladder, and the backend's rate limit is what bounds a pathological loop). Read
+ * failures count as clean (best-effort, like fitWindowVerified); a refused respawn (backend rate
+ * limit) is reported as `ok: false` so the caller logs it — the next topology tick retries. */
+export async function recoverDpiVerified(
+	ops: DpiRecoveryOps,
+	targetScale: number,
+	opts: { sleep: (ms: number) => Promise<void>; settleMs?: number }
+): Promise<DpiRecoveryResult> {
+	const settle = opts.settleMs ?? 300;
+	let scale: number;
+	try {
+		scale = await ops.readContentScale();
+	} catch {
+		return { ok: true, action: 'none', mismatch: null };
+	}
+	const mismatch = dpiMismatch(targetScale, scale);
+	if (mismatch === null) return { ok: true, action: 'none', mismatch: null };
+	await ops.nudgeSize();
+	await opts.sleep(settle);
+	let after: number;
+	try {
+		after = await ops.readContentScale();
+	} catch {
+		// Window gone mid-recovery (destroyed elsewhere): nothing left to recover here.
+		return { ok: true, action: 'nudge', mismatch };
+	}
+	if (dpiMismatch(targetScale, after) === null) {
+		return { ok: true, action: 'nudge', mismatch };
+	}
+	// Terminal step: the respawn replaces this webview, so nothing after it is expected to run.
+	try {
+		await ops.respawn();
+		return { ok: true, action: 'respawn', mismatch };
+	} catch (err) {
+		void err; // refused (e.g. backend rate limit) — logged by the caller, retried on the next tick
+		return { ok: false, action: 'respawn', mismatch };
+	}
+}

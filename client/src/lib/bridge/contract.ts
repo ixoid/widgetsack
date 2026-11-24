@@ -127,6 +127,9 @@ export const COMMANDS = {
 	getOverlayEdit: 'get_overlay_edit',
 	quitFlushed: 'quit_flushed',
 	reloadWindow: 'reload_window',
+	// destroy + fresh-webview rebuild of the CALLING overlay window (command/windows.rs) — the last
+	// resort of the content-DPI recovery ladder; rate-limited per label on the backend side
+	respawnOverlay: 'respawn_overlay',
 	logDiag: 'log_diag',
 	logClient: 'log_client',
 	processDiagnostics: 'process_diagnostics',
