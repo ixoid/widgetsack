@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
 	driftTrigger,
+	dpiMismatch,
 	fitMismatch,
 	fitWindowVerified,
 	overlayDriftMismatch,
+	recoverDpiVerified,
+	type DpiRecoveryOps,
 	type PhysicalBox
 } from './windowFit';
 
@@ -117,5 +120,102 @@ describe('driftTrigger', () => {
 		expect(driftTrigger('y 2152≠2160', 'x 644≠652')).toEqual({ fire: true, next: 'x 644≠652' });
 		expect(driftTrigger('y 2152≠2160', null)).toEqual({ fire: false, next: null });
 		expect(driftTrigger(null, null)).toEqual({ fire: false, next: null });
+	});
+});
+
+/** Fake DpiRecoveryOps over a scripted content scale: the value the webview actually renders at. */
+function fakeDpi(opts: { scale: number | Error; nudgedScale?: number | Error }) {
+	const readContentScale = vi.fn(async () => {
+		// After the nudge the "OS" re-answers with the corrected scale (or the same stale one when
+		// no correction was scripted); an Error script = the window vanished mid-recovery.
+		if (readContentScale.mock.calls.length > 1 && opts.nudgedScale !== undefined) {
+			if (opts.nudgedScale instanceof Error) throw opts.nudgedScale;
+			return opts.nudgedScale;
+		}
+		if (opts.scale instanceof Error) throw opts.scale;
+		return opts.scale;
+	});
+	const nudgeSize = vi.fn(async () => undefined);
+	const respawn = vi.fn(async () => undefined);
+	return { readContentScale, nudgeSize, respawn };
+}
+
+describe('dpiMismatch', () => {
+	it('is null when the content scale equals the monitor scale', () => {
+		expect(dpiMismatch(1, 1)).toBeNull();
+		expect(dpiMismatch(1.25, 1.25)).toBeNull();
+		expect(dpiMismatch(1.5, 1.5)).toBeNull();
+	});
+
+	it('tolerates rounding jitter around the same scale', () => {
+		expect(dpiMismatch(1, 1.01)).toBeNull();
+		expect(dpiMismatch(1.25, 1.2401)).toBeNull();
+	});
+
+	it('names the content vs monitor scales when the webview renders at the wrong DPI', () => {
+		expect(dpiMismatch(1, 1.25)).toBe('dpi 1.25≠1');
+		expect(dpiMismatch(1.5, 1)).toBe('dpi 1≠1.5');
+		expect(dpiMismatch(2, 2.5)).toBe('dpi 2.5≠2');
+	});
+});
+
+describe('recoverDpiVerified', () => {
+	const settle = { sleep: async () => undefined };
+
+	it('does nothing when the content renders at the monitor scale', async () => {
+		const ops = fakeDpi({ scale: 1 });
+		const result = await recoverDpiVerified(ops, 1, settle);
+		expect(result).toEqual({ ok: true, action: 'none', mismatch: null });
+		expect(ops.nudgeSize).not.toHaveBeenCalled();
+		expect(ops.respawn).not.toHaveBeenCalled();
+	});
+
+	it('treats an unreadable scale as clean (best-effort, never throws)', async () => {
+		const ops = fakeDpi({ scale: new Error('webview gone') });
+		const result = await recoverDpiVerified(ops, 1, settle);
+		expect(result).toEqual({ ok: true, action: 'none', mismatch: null });
+	});
+
+	it('nudges the window size when the content DPI is stuck and the nudge fixes it', async () => {
+		const ops = fakeDpi({ scale: 1.25, nudgedScale: 1 });
+		const sleep = vi.fn(async () => undefined);
+		const result = await recoverDpiVerified(ops, 1, { sleep });
+		expect(result).toEqual({ ok: true, action: 'nudge', mismatch: 'dpi 1.25≠1' });
+		expect(ops.nudgeSize).toHaveBeenCalledTimes(1);
+		expect(sleep).toHaveBeenCalled();
+		expect(ops.respawn).not.toHaveBeenCalled();
+	});
+
+	it('escalates to a respawn when the nudge leaves the content DPI stuck', async () => {
+		const ops = fakeDpi({ scale: 1.25 });
+		const result = await recoverDpiVerified(ops, 1, settle);
+		expect(result).toEqual({ ok: true, action: 'respawn', mismatch: 'dpi 1.25≠1' });
+		expect(ops.nudgeSize).toHaveBeenCalledTimes(1);
+		expect(ops.respawn).toHaveBeenCalledTimes(1);
+	});
+
+	it('treats a window that vanished mid-recovery as recovered (nothing left to fix)', async () => {
+		const ops = fakeDpi({ scale: 1.25, nudgedScale: new Error('window destroyed elsewhere') });
+		const result = await recoverDpiVerified(ops, 1, settle);
+		expect(result).toEqual({ ok: true, action: 'nudge', mismatch: 'dpi 1.25≠1' });
+		expect(ops.respawn).not.toHaveBeenCalled();
+	});
+
+	it('reports a refused respawn instead of claiming success (rate-limited by the backend)', async () => {
+		const ops = fakeDpi({ scale: 1.25 });
+		ops.respawn.mockRejectedValue(new Error('rate limited'));
+		const result = await recoverDpiVerified(ops, 1, settle);
+		expect(result).toEqual({ ok: false, action: 'respawn', mismatch: 'dpi 1.25≠1' });
+	});
+});
+
+describe('dpi ops type', () => {
+	it('matches the DpiRecoveryOps shape used by the overlay adapter', () => {
+		const ops: DpiRecoveryOps = {
+			readContentScale: async () => 1,
+			nudgeSize: async () => undefined,
+			respawn: async () => undefined
+		};
+		expect(Object.keys(ops).sort()).toEqual(['nudgeSize', 'readContentScale', 'respawn']);
 	});
 });

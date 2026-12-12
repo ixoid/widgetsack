@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -285,9 +285,139 @@ pub(crate) fn respawn_main_hidden(app: &tauri::AppHandle, reason: &str) {
     }
 }
 
+// --- content-DPI respawn (overlay self-recovery; client contract `respawn_overlay`) -------------------
+// A monitor flap (Windows drops a monitor from the topology for a few seconds) can leave an overlay
+// webview rendering at ANOTHER monitor's DPI — a pixel-perfect window whose widgets render 25%
+// oversized and overflow the screen. The client's fit ladder nudges the size (the cheap fix); when
+// that fails it calls this command, because a stuck webview/HWND DPI is only guaranteed fixed by a
+// FRESH window. The command respawns the CALLING window only, rate-limited per label.
+
+/// Respawn attempts per label within [`RESPAWN_WINDOW`] — the hard loop breaker against an
+/// environment where every fresh webview is born stuck.
+const RESPAWN_MAX_PER_WINDOW: usize = 2;
+const RESPAWN_WINDOW: Duration = Duration::from_secs(60);
+
+/// Per-label respawn attempt timestamps for the rate limit (log.rs `BUFFER` style OnceLock+Mutex).
+static OVERLAY_RESPAWNS: std::sync::OnceLock<Mutex<HashMap<String, Vec<Instant>>>> =
+    std::sync::OnceLock::new();
+
+fn respawns() -> &'static Mutex<HashMap<String, Vec<Instant>>> {
+    OVERLAY_RESPAWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The stable monitor key in an `overlay-<key>` label (overlay.ts `OVERLAY_LABEL_PREFIX`). Validated
+/// against a conservative ASCII charset because the key is spliced into the rebuilt window's URL
+/// (`/?monitor=<key>`). Only the CALLING window's label is ever accepted — a stray label can't
+/// target `main` or the studio.
+fn overlay_key_from_label(label: &str) -> Option<String> {
+    let key = label.strip_prefix("overlay-")?;
+    let safe = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if safe { Some(key.to_string()) } else { None }
+}
+
+/// Rate-limit decision: fewer than `max` attempts within `window` before `now`. Pure seam (tested
+/// below) — timestamps age out, re-arming the ladder for the next topology flap.
+fn respawn_allowed(last: &[Instant], now: Instant, max: usize, window: Duration) -> bool {
+    last.iter()
+        .filter(|t| now.duration_since(**t) <= window)
+        .count()
+        < max
+}
+
+/// Destroy-and-rebuild an overlay window with a FRESH webview (command/windows.rs `respawn_main_hidden`
+/// for secondaries). Born hidden on the seeded 'bottom' layer; its Canvas init re-fits the monitor and
+/// re-applies the real presentation layer, exactly like a reconcile-spawned overlay. Window creation
+/// needs the main thread (see the callers of [`respawn_main_hidden`]).
+pub(crate) fn respawn_overlay_hidden(app: &tauri::AppHandle, key: &str, reason: &str) {
+    let label = format!("overlay-{}", key);
+    match tauri::WebviewWindowBuilder::new(
+        app,
+        label.as_str(),
+        tauri::WebviewUrl::App(format!("/?monitor={}", key).into()),
+    )
+    .transparent(true)
+    .shadow(false)
+    .decorations(false)
+    .always_on_top(false)
+    .always_on_bottom(true)
+    .skip_taskbar(true)
+    .focused(false)
+    .visible(false)
+    .disable_drag_drop_handler()
+    // Same WebView2 args as every other window (shared user-data folder) — see mcp::browser_args.
+    .additional_browser_args(&crate::mcp::app_browser_args(app))
+    .build()
+    {
+        Ok(_) => log::info("reclaim", "respawned overlay (fresh webview)")
+            .field("reason", reason)
+            .field("window", &label)
+            .emit(),
+        Err(err) => log::warn("reclaim", "failed to respawn overlay")
+            .field("error", err)
+            .field("window", &label)
+            .emit(),
+    }
+}
+
+/// Rebuild the CALLING overlay window's webview (client `respawn_overlay`, the terminal step of the
+/// content-DPI recovery ladder). Rate-limited per label — a refusal is reported back so the client
+/// logs it as STUCK and the next topology tick retries. The rebuild is delayed (mirroring
+/// overlay.ts CREATE_RETRY_DELAY_MS) so the destroyed window's label is free when the builder runs.
+#[tauri::command]
+pub async fn respawn_overlay(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    let key = overlay_key_from_label(window.label())
+        .ok_or_else(|| String::from("respawn_overlay: not an overlay window"))?;
+    let now = Instant::now();
+    {
+        let mut map = respawns()
+            .lock()
+            .map_err(|_| String::from("respawn_overlay: lock poisoned"))?;
+        let last = map.entry(window.label().to_string()).or_default();
+        last.retain(|t| now.duration_since(*t) <= RESPAWN_WINDOW);
+        if !respawn_allowed(last, now, RESPAWN_MAX_PER_WINDOW, RESPAWN_WINDOW) {
+            log::warn("reclaim", "overlay respawn rate-limited")
+                .field("window", window.label())
+                .emit();
+            return Err(String::from(
+                "respawn rate-limited; next recovery tick will retry",
+            ));
+        }
+        last.push(now);
+    }
+    let label = window.label().to_string();
+    log::info("reclaim", "respawning overlay (content DPI stuck)")
+        .field("window", &label)
+        .emit();
+    window.destroy().map_err(|e| e.to_string())?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let h = handle.clone();
+        let k = key.clone();
+        if handle
+            .run_on_main_thread(move || {
+                respawn_overlay_hidden(&h, &k, "dpi respawn");
+            })
+            .is_err()
+        {
+            log::warn("reclaim", "failed to dispatch overlay respawn").emit();
+        }
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{OverlayEditState, QuitFlush, focus_policy_applies};
+    use super::{
+        Duration, Instant, OverlayEditState, QuitFlush, focus_policy_applies,
+        overlay_key_from_label, respawn_allowed,
+    };
 
     #[test]
     fn focus_policy_covers_every_overlay_but_never_the_studio() {
@@ -327,5 +457,45 @@ mod tests {
         assert!(state.get());
         assert!(!state.toggle());
         assert!(!state.get());
+    }
+
+    #[test]
+    fn overlay_key_extracts_from_real_overlay_labels() {
+        assert_eq!(
+            overlay_key_from_label("overlay-CRXED00-UID516").as_deref(),
+            Some("CRXED00-UID516")
+        );
+        assert_eq!(
+            overlay_key_from_label("overlay-dev-monitor_2").as_deref(),
+            Some("dev-monitor_2")
+        );
+    }
+
+    #[test]
+    fn overlay_key_rejects_non_overlay_labels_and_unsafe_key_charset() {
+        // Only the CALLING window's label is accepted — nothing may target `main` or the studio.
+        assert_eq!(overlay_key_from_label("main"), None);
+        assert_eq!(overlay_key_from_label("studio"), None);
+        assert_eq!(overlay_key_from_label("overlay-"), None);
+        // The key is spliced into the rebuilt window's URL — nothing URL-meaningful may pass.
+        assert_eq!(overlay_key_from_label("overlay-a?b"), None);
+        assert_eq!(overlay_key_from_label("overlay-a&b"), None);
+        assert_eq!(overlay_key_from_label("overlay-a/b"), None);
+        assert_eq!(overlay_key_from_label("overlay-a b"), None);
+    }
+
+    #[test]
+    fn respawn_allows_up_to_the_budget_then_blocks_within_the_window() {
+        let now = Instant::now();
+        let win = Duration::from_secs(60);
+        let mut last = Vec::new();
+        assert!(respawn_allowed(&last, now, 2, win));
+        last.push(now);
+        assert!(respawn_allowed(&last, now, 2, win)); // 1 attempt inside the window — still allowed
+        last.push(now);
+        assert!(!respawn_allowed(&last, now, 2, win)); // budget spent — blocked
+        // Attempts age out of the window, re-arming the ladder for the next topology flap.
+        let later = now + Duration::from_secs(61);
+        assert!(respawn_allowed(&last, later, 2, win));
     }
 }
