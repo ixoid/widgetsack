@@ -19,6 +19,7 @@ import {
 	initialModel,
 	isRefusedError,
 	reduce,
+	stalledLive as isStalledLive,
 	viewOf,
 	WATCHDOG_MS,
 	type CameraView,
@@ -105,8 +106,9 @@ export function startCameraSession(
 		model = reduce(model, e, deps.now());
 		const v = viewOf(model);
 		if (stopped) return;
-		// Only a live stall counts: a retrying/connecting wire means the backend is on it.
-		const nowStalled = model.stalled && model.wire === 'live';
+		// isStalledLive: a live-wire silence, or a retrying wire that blew past its promised retry —
+		// in both cases the backend is no longer "on it" and the restart ladder must fire.
+		const nowStalled = isStalledLive(model);
 		if (nowStalled !== stalledLive) {
 			stalledLive = nowStalled;
 			if (nowStalled) hooks?.onStall();

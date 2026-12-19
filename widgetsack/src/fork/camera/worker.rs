@@ -253,6 +253,15 @@ fn log_failure(kind: CameraErrorKind, phase: &'static str) {
         .emit();
 }
 
+/// A silent worker end is a diagnosis black hole (2026-12-19: the widget froze at "retrying" for
+/// hours while nobody knew the worker had stopped) — every one of these ends gets a line. No
+/// camera/URL material in any reason string.
+fn log_end(reason: &'static str) {
+    crate::log::info("camera", "worker ended")
+        .field("reason", reason)
+        .emit();
+}
+
 pub async fn run<S: Sink>(
     sink: S,
     load: LoadConfig,
@@ -287,6 +296,7 @@ pub async fn run<S: Sink>(
         event.error = Some(kind);
         event.retry_in_ms = delay.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         if !sink.status(&event) {
+            log_end("no live subscriber for the retry status");
             return;
         }
         tokio::select! {
@@ -511,6 +521,7 @@ async fn pump<S: Sink>(
             };
             codec = Some(params.rfc6381_codec().to_owned());
             if !sink.media(message) {
+                log_end("config rejected: subscriber channel closed");
                 return Outcome::Stop;
             }
             configured = true;
@@ -524,6 +535,7 @@ async fn pump<S: Sink>(
         let timestamp = frame.timestamp();
         let ts_us = ticks_to_us(timestamp.elapsed(), timestamp.clock_rate().get());
         if !sink.media(encode_frame(seq, ts_us, is_key, frame.data())) {
+            log_end("frame rejected: subscriber channel closed");
             return Outcome::Stop;
         }
         seq = seq.wrapping_add(1);
@@ -532,6 +544,7 @@ async fn pump<S: Sink>(
             let mut event = StatusEvent::new(StreamState::Live);
             event.codec = codec;
             if !sink.status(&event) {
+                log_end("live status rejected: subscriber channel closed");
                 return Outcome::Stop;
             }
         }
