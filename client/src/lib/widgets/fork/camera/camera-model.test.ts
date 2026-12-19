@@ -5,6 +5,7 @@ import {
 	isRefusedError,
 	reduce,
 	REFUSED_ERROR,
+	stalledLive,
 	stateText,
 	viewFromStatus,
 	viewFromWire,
@@ -358,6 +359,81 @@ describe('watchdogs (fake clock)', () => {
 		}
 		const p = reduce(initialModel(0), { type: 'problem', problem: 'decodeError' }, 0);
 		expect(viewOf(reduce(p, { type: 'tick' }, 60_000))).toBe('decodeError');
+	});
+
+	it('a retrying wire that blows past its promised retry deadline stalls (dead backend)', () => {
+		// The backend announces the next status 1 s out; the deadline adds the cover for one full
+		// step attempt (10 s) + margin, so a healthy slow attempt is never declared dead.
+		const m = run([
+			[status('retrying', { retryInMs: 1000 }), 0],
+			[{ type: 'tick' }, 16_001]
+		]);
+		expect(m.stalled).toBe(true);
+		// No visual change: the wire still says retrying — the session restarts on the stall.
+		expect(viewOf(m)).toBe('noSignal');
+	});
+
+	it('a retrying wire inside its deadline does not stall (a slow attempt is healthy)', () => {
+		const m = run([
+			[status('retrying', { retryInMs: 1000 }), 0],
+			[{ type: 'tick' }, 16_000]
+		]);
+		expect(m.stalled).toBe(false);
+	});
+
+	it('a retrying wire with a longer deadline stalls only past that deadline', () => {
+		let m = run([
+			[status('retrying', { retryInMs: 1000 }), 0],
+			[status('retrying', { retryInMs: 30_000 }), 2_000]
+		]);
+		m = reduce(m, { type: 'tick' }, 17_000);
+		expect(m.stalled).toBe(false);
+		m = reduce(m, { type: 'tick' }, 47_001);
+		expect(m.stalled).toBe(true);
+	});
+
+	it('a parked retry (no retryInMs) never stalls: it waits for a config save', () => {
+		const m = run([
+			[status('retrying'), 0],
+			[{ type: 'tick' }, 600_000]
+		]);
+		expect(m.stalled).toBe(false);
+	});
+
+	it('a frame before the deadline cancels it (the backend is alive)', () => {
+		let m = run([
+			[status('retrying', { retryInMs: 1000 }), 0],
+			[{ type: 'frame', keyframe: true }, 5_000]
+		]);
+		m = reduce(m, { type: 'tick' }, 600_000);
+		expect(m.stalled).toBe(false);
+	});
+
+	it('stalledLive: the live watchdog and the retry deadline both drive the restart ladder', () => {
+		// The classic live watchdog (existing behaviour, now through the shared helper).
+		const live = run([
+			[status('live'), 0],
+			[{ type: 'tick' }, 10_001]
+		]);
+		expect(stalledLive(live)).toBe(true);
+		// The new path: a silent backend past its retry deadline, wire still retrying.
+		const dead = run([
+			[status('retrying', { retryInMs: 1000 }), 0],
+			[{ type: 'tick' }, 16_001]
+		]);
+		expect(stalledLive(dead)).toBe(true);
+		// Healthy retrying inside the deadline is not a stall.
+		const retrying = run([
+			[status('retrying', { retryInMs: 30_000 }), 0],
+			[{ type: 'tick' }, 20_000]
+		]);
+		expect(stalledLive(retrying)).toBe(false);
+		// A live wire with a fresh frame is not a stall either.
+		const healthy = run([
+			[status('live'), 0],
+			[{ type: 'frame', keyframe: true }, 1_000]
+		]);
+		expect(stalledLive(healthy)).toBe(false);
 	});
 
 	it('ticks that change nothing return the same state object', () => {

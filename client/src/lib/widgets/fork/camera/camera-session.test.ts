@@ -9,7 +9,12 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CameraDecoder } from './camera-decoder';
-import { DECODE_ERROR_HOLD_MS, REFUSED_ERROR, WATCHDOG_MS } from './camera-model';
+import {
+	DECODE_ERROR_HOLD_MS,
+	RETRY_DEADLINE_EXTRA_MS,
+	REFUSED_ERROR,
+	WATCHDOG_MS
+} from './camera-model';
 import { getDiagnostics } from './camera-diagnostics';
 import {
 	defaultSessionDeps,
@@ -627,12 +632,40 @@ describe('restart after a silent live stall', () => {
 		stop();
 	});
 
-	it('does not restart while the wire says retrying: the backend is reconnecting', async () => {
+	it('a timed retry past its deadline restarts: the backend promised, then died', async () => {
 		const f = fakes();
 		const stop = runCameraStream('k', canvas, f.onView, f.deps);
 		await goLive(f);
 		f.channels[0].onmessage({ kind: 'status', state: 'retrying', retryInMs: 2000 });
-		await tickFor(120_000);
+		// deadline = retryInMs + RETRY_DEADLINE_EXTRA_MS (one step attempt + margin); ticks inside
+		// it must not restart — the backend is mid-attempt and still "on it".
+		await tickFor(2000 + RETRY_DEADLINE_EXTRA_MS);
+		expect(subs(f)).toBe(1);
+		expect(f.views.at(-1)).toBe('noSignal');
+		await tickFor(STATS_INTERVAL_MS); // the first tick past the deadline stalls: restart at once
+		await tickFor(1);
+		expect(f.order).toEqual(['sub:k', 'unsub:k', 'sub:k']);
+		expect(f.views.at(-1)).toBe('connecting');
+		stop();
+	});
+
+	it('does not restart a timed retry still inside its deadline (a slow attempt is healthy)', async () => {
+		const f = fakes();
+		const stop = runCameraStream('k', canvas, f.onView, f.deps);
+		await goLive(f);
+		f.channels[0].onmessage({ kind: 'status', state: 'retrying', retryInMs: 30_000 });
+		await tickFor(30_000 + RETRY_DEADLINE_EXTRA_MS); // the tick lands exactly ON the deadline
+		expect(f.order).toEqual(['sub:k']);
+		expect(f.views.at(-1)).toBe('noSignal');
+		stop();
+	});
+
+	it('does not restart a parked retry (no retryInMs): it waits for a config save', async () => {
+		const f = fakes();
+		const stop = runCameraStream('k', canvas, f.onView, f.deps);
+		await goLive(f);
+		f.channels[0].onmessage({ kind: 'status', state: 'retrying' });
+		await tickFor(600_000);
 		expect(f.order).toEqual(['sub:k']);
 		expect(f.views.at(-1)).toBe('noSignal');
 		stop();

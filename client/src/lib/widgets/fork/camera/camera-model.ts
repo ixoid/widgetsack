@@ -27,6 +27,14 @@ export type DecoderProblem = 'unsupportedCodec' | 'decodeError' | 'decoderUnavai
 export const WATCHDOG_MS = 10_000;
 /** A decodeError may clear on a draw only this long after it was raised (the burst window). */
 export const DECODE_ERROR_HOLD_MS = 10_000;
+/**
+ * Added to a `retrying` status's `retryInMs` before its silence counts as a DEAD backend: the cover
+ * for one full step attempt (STEP_TIMEOUT 10 s — the next status lands only after the attempt
+ * finishes) plus margin, so a healthy slow retry ladder is never declared dead. Past the deadline a
+ * restart is worth firing even on a retrying wire: a worker that died right after announcing the
+ * retry would otherwise leave the widget waiting for a status that never comes.
+ */
+export const RETRY_DEADLINE_EXTRA_MS = 15_000;
 
 /** The one place all user-facing copy lives. `live` has no text, the picture speaks. */
 export const VIEW_TEXT: Record<CameraView, string> = {
@@ -112,6 +120,12 @@ export type ModelState = {
 	stalled: boolean;
 	/** Last sign of life: start, status, CONFIG, frame. */
 	progressAt: number;
+	/**
+	 * When the current `retrying` wire promised its next status (retryInMs + attempt cover), or null
+	 * (no timed retry pending). Past it with no word, the backend is presumed dead — see
+	 * {@link stalledLive}.
+	 */
+	retryDeadline: number | null;
 };
 
 export type ModelEvent =
@@ -135,7 +149,8 @@ export const initialModel = (nowMs: number): ModelState => ({
 	problem: null,
 	problemAt: 0,
 	stalled: false,
-	progressAt: nowMs
+	progressAt: nowMs,
+	retryDeadline: null
 });
 
 export function reduce(s: ModelState, e: ModelEvent, nowMs: number): ModelState {
@@ -170,13 +185,24 @@ export function reduce(s: ModelState, e: ModelEvent, nowMs: number): ModelState 
 				codec: e.msg.codec ?? s.codec,
 				wire,
 				stalled: false,
-				progressAt: nowMs
+				progressAt: nowMs,
+				// A timed retry promises its next status; a park (no retryInMs) waits for a save
+				// instead and must never time out here.
+				retryDeadline:
+					e.msg.state === 'retrying' && e.msg.retryInMs !== undefined
+						? nowMs + e.msg.retryInMs + RETRY_DEADLINE_EXTRA_MS
+						: null
 			};
 		}
 		case 'config':
-			return { ...s, codec: e.codec, stalled: false, progressAt: nowMs };
+			return { ...s, codec: e.codec, stalled: false, progressAt: nowMs, retryDeadline: null };
 		case 'frame':
-			return { ...s, stalled: e.keyframe ? false : s.stalled, progressAt: nowMs };
+			return {
+				...s,
+				stalled: e.keyframe ? false : s.stalled,
+				progressAt: nowMs,
+				retryDeadline: null
+			};
 		case 'problem':
 			return { ...s, problem: e.problem, problemAt: nowMs };
 		case 'drawn':
@@ -186,15 +212,25 @@ export function reduce(s: ModelState, e: ModelEvent, nowMs: number): ModelState 
 				? { ...s, problem: null }
 				: s;
 		case 'tick': {
+			if (s.stalled) return s;
 			const waiting = s.wire === 'connecting' || s.wire === 'live';
-			return !s.stalled && waiting && nowMs - s.progressAt > WATCHDOG_MS
-				? { ...s, stalled: true }
-				: s;
+			if (waiting && nowMs - s.progressAt > WATCHDOG_MS) return { ...s, stalled: true };
+			if (s.retryDeadline !== null && nowMs > s.retryDeadline) return { ...s, stalled: true };
+			return s;
 		}
 	}
 }
 
 export const codecOf = (s: ModelState): string | null => s.codec;
+
+/**
+ * Whether the session must treat this state as a stall worth its restart ladder. Two shapes: the
+ * classic live watchdog (wire never made it / stopped making it past the silence budget), and a
+ * `retrying` wire whose promised retry deadline passed without a word — the backend died between
+ * announcing a retry and delivering it, and "the backend is on it" is no longer true.
+ */
+export const stalledLive = (s: ModelState): boolean =>
+	s.stalled && (s.wire === 'live' || s.wire === 'noSignal');
 
 export function viewOf(s: ModelState): CameraView {
 	if (s.problem) return s.problem;
